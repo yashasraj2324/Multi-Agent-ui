@@ -59,12 +59,14 @@ export function AccessCodePanel({
       <div className="flex items-start justify-between gap-4">
         <div>
           <h2 className="text-[20px] font-semibold leading-[28px] tracking-[-0.015em] text-[#161A23]">
-            {isLimitReached ? "Public demo limit reached" : "Unlock unlimited runs"}
+            {isLimitReached ? "Live run limit reached" : "Enter an access code"}
           </h2>
           <p className="mt-1.5 max-w-[60ch] text-[14px] leading-[22px] text-[#5A6173]">
             {isLimitReached
-              ? `You have used all ${quota.limit} public runs for this browser session. Enter an access code to continue running live queries, or open a finished sample.`
-              : `Public visitors receive ${quota.limit} live research runs per session (${quota.remaining} remaining). Enter an access code to remove this cap.`}
+              ? quota.canUnlock
+                ? `You have used all ${quota.limit} live ${quota.limit === 1 ? "run" : "runs"} for this browser. If you were given an access code, enter it for more runs, or open the finished sample.`
+                : `You have used all ${quota.limit} live ${quota.limit === 1 ? "run" : "runs"} for this browser. Open the finished sample to see a complete report.`
+              : `Visitors get ${quota.limit} live ${quota.limit === 1 ? "run" : "runs"} (${quota.remaining} remaining). An access code, if you were given one, adds more.`}
           </p>
         </div>
         {onClose ? (
@@ -78,6 +80,17 @@ export function AccessCodePanel({
         ) : null}
       </div>
 
+      {!quota.canUnlock ? (
+        <div className="mt-4">
+          <button
+            type="button"
+            onClick={onOpenSample}
+            className="inline-flex h-10 items-center justify-center rounded-[6px] bg-[#3347D6] px-4 text-[14px] font-semibold text-[#FFFFFF] transition-colors duration-[120ms] hover:bg-[#2738B8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3347D6] whitespace-nowrap"
+          >
+            Open a finished sample
+          </button>
+        </div>
+      ) : (
       <form onSubmit={handleSubmit} className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center">
         <label htmlFor="demo-access-code" className="sr-only">
           Access code
@@ -108,6 +121,7 @@ export function AccessCodePanel({
           </button>
         </div>
       </form>
+      )}
 
       {errorMsg ? (
         <p role="alert" className="mt-2.5 text-[13px] font-medium text-[#B42318]">
@@ -115,9 +129,6 @@ export function AccessCodePanel({
         </p>
       ) : null}
 
-      <p className="mt-3 text-[12px] leading-[18px] text-[#5A6173]">
-        Evaluator code for testing: <span className="font-medium text-[#161A23]">RESEARCH-2026</span>
-      </p>
-    </section>
+</section>
   );
 }

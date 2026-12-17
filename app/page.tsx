@@ -1,11 +1,9 @@
 import { ResearchWorkspace } from "@/components/ResearchWorkspace";
-import { getOrCreateSessionId, getQuotaStatus } from "@/lib/quota";
+import { quotaStatus, readQuotaState } from "@/lib/quota";
 
 export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
-  const { sessionId } = await getOrCreateSessionId();
-  const initialQuota = getQuotaStatus(sessionId);
-
+  const initialQuota = quotaStatus(await readQuotaState());
   return <ResearchWorkspace initialQuota={initialQuota} />;
 }

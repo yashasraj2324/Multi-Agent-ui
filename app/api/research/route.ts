@@ -1,562 +1,279 @@
 import { NextResponse } from "next/server";
 import {
-  formatGeminiError,
-  getGeminiClient,
-  hasConfiguredGeminiKey,
-} from "@/lib/gemini";
-import {
   canStartRun,
-  getOrCreateSessionId,
-  getQuotaStatus,
-  getSessionCookieName,
-  recordCompletedRun,
+  isQuotaConfigured,
+  quotaSetCookie,
+  quotaStatus,
+  readQuotaState,
+  withRunStarted,
 } from "@/lib/quota";
-import type {
-  AgentStageId,
-  ResearchSource,
-  ResearchStreamEvent,
-} from "@/lib/types";
+import type { DemoQuotaStatus } from "@/lib/types";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+// A live run takes minutes. 300s is the ceiling on Vercel Hobby with Fluid
+// Compute; raise it (up to 800) on Pro. See DEPLOY.md.
+export const maxDuration = 300;
 
-function extractDomain(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, "");
-  } catch {
-    return "source";
+const MIN_QUESTION_CHARS = 12;
+const MAX_QUESTION_CHARS = 280;
+const HEARTBEAT_MS = 15_000;
+
+interface FriendlyError {
+  status: number;
+  code: string;
+  message: string;
+  nextStep: string;
+}
+
+function fail(e: FriendlyError, quota?: DemoQuotaStatus) {
+  return NextResponse.json(
+    {
+      error: e.code,
+      message: e.message,
+      counted: false,
+      nextStep: e.nextStep,
+      ...(quota ? { quota } : {}),
+    },
+    { status: e.status }
+  );
+}
+
+const sse = (event: unknown) => `data: ${JSON.stringify(event)}\n\n`;
+
+/** Turns a refusal from the Python API into something a visitor can act on. */
+async function describeBackendFailure(res: Response): Promise<FriendlyError> {
+  const type = res.headers.get("content-type") ?? "";
+  if (!type.includes("application/json")) {
+    // Free hosts return an HTML "starting" page while a sleeping service wakes.
+    return {
+      status: 503,
+      code: "BACKEND_WAKING",
+      message: "The research service is waking up.",
+      nextStep: "Wait about a minute and run it again, or open the finished sample.",
+    };
+  }
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    message?: string;
+    nextStep?: string;
+  };
+  switch (data.error) {
+    case "BUSY":
+      return {
+        status: 503,
+        code: "BUSY",
+        message: "Another report is being written right now.",
+        nextStep: data.nextStep ?? "Wait a minute and try again, or open the finished sample.",
+      };
+    case "DAILY_CAP":
+      return {
+        status: 503,
+        code: "DAILY_CAP",
+        message: "Today's live runs are used up.",
+        nextStep: data.nextStep ?? "Open the finished sample, or come back tomorrow.",
+      };
+    case "INVALID_QUESTION":
+      return {
+        status: 400,
+        code: "INVALID_QUESTION",
+        message: data.message ?? "That question could not be used.",
+        nextStep: "Edit the question and try again.",
+      };
+    default:
+      // 401 means BACKEND_SECRET differs between the two hosts. Do not tell visitors that.
+      console.error("research backend refused request", res.status, data.error);
+      return {
+        status: 502,
+        code: "BACKEND_ERROR",
+        message: "The research service could not start this run.",
+        nextStep: "Try again later, or open the finished sample.",
+      };
   }
 }
 
-function mergeGroundedSources(
-  steps: unknown[] | undefined,
-  existing: ResearchSource[]
-): ResearchSource[] {
-  const byUrl = new Map<string, ResearchSource>();
-  for (const s of existing) {
-    byUrl.set(s.url, s);
-  }
+/**
+ * Copies the backend's SSE stream to the browser. It adds the quota to the
+ * `complete` event, sends a comment line every 15s so proxies keep the
+ * connection open, and reports an error if the backend stops without finishing.
+ */
+function relay(upstream: Response, quota: DemoQuotaStatus, signal: AbortSignal) {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const reader = upstream.body!.getReader();
 
-  for (const rawStep of steps ?? []) {
-    const step = rawStep as {
-      type?: string;
-      content?: Array<{
-        type?: string;
-        text?: string;
-        annotations?: Array<{
-          type?: string;
-          url?: string;
-          title?: string;
-        }>;
-      }>;
-    };
-    if (step.type === "model_output") {
-      for (const block of step.content ?? []) {
-        if (block.type === "text") {
-          for (const ann of block.annotations ?? []) {
-            if (ann.type === "url_citation" && ann.url) {
-              if (!byUrl.has(ann.url)) {
-                const domain = extractDomain(ann.url);
-                byUrl.set(ann.url, {
-                  id: byUrl.size + 1,
-                  title: ann.title?.trim() || domain,
-                  url: ann.url,
-                  domain,
-                });
-              }
-            }
-          }
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let buffer = "";
+      let finished = false;
+      let closed = false;
+      const push = (text: string) => {
+        if (!closed) controller.enqueue(encoder.encode(text));
+      };
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeat);
+        try {
+          controller.close();
+        } catch {
+          /* already closed */
         }
-      }
-    }
-  }
+      };
+      const heartbeat = setInterval(() => push(": ping\n\n"), HEARTBEAT_MS);
+      const onAbort = () => {
+        reader.cancel().catch(() => {});
+        close();
+      };
+      signal.addEventListener("abort", onAbort);
 
-  return Array.from(byUrl.values());
+      push(sse({ type: "quota", quota }));
+
+      const forward = (block: string) => {
+        const line = block.split("\n").find((l) => l.startsWith("data: "));
+        if (!line) return;
+        try {
+          const evt = JSON.parse(line.slice(6));
+          if (evt.type === "complete") {
+            finished = true;
+            push(sse({ ...evt, quota }));
+            return;
+          }
+          if (evt.type === "error") finished = true;
+        } catch {
+          return; // malformed event: drop it
+        }
+        push(`${block}\n\n`);
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const blocks = buffer.split("\n\n");
+          buffer = blocks.pop() ?? "";
+          blocks.forEach(forward);
+        }
+        if (buffer.trim()) forward(buffer);
+        if (!finished && !signal.aborted) {
+          push(
+            sse({
+              type: "error",
+              message: "The research service stopped before the report was finished.",
+              counted: true,
+              nextStep: "Try again later, or open the finished sample.",
+              code: "UPSTREAM_ERROR",
+            })
+          );
+        }
+      } catch (err) {
+        if (!signal.aborted) {
+          console.error("research stream failed", err);
+          push(
+            sse({
+              type: "error",
+              message: "The connection to the research service dropped.",
+              counted: true,
+              nextStep: "Try again later, or open the finished sample.",
+              code: "UPSTREAM_ERROR",
+            })
+          );
+        }
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        close();
+      }
+    },
+    cancel() {
+      reader.cancel().catch(() => {});
+    },
+  });
 }
 
 export async function POST(request: Request) {
+  const backendUrl = process.env.BACKEND_URL?.trim().replace(/\/+$/, "");
+  const backendSecret = process.env.BACKEND_SECRET?.trim();
+  if (!backendUrl || !backendSecret || !isQuotaConfigured()) {
+    console.error("demo is not configured: set BACKEND_URL, BACKEND_SECRET and QUOTA_SECRET");
+    return fail({
+      status: 503,
+      code: "NOT_CONFIGURED",
+      message: "Live runs are not set up on this server yet.",
+      nextStep: "Open the finished sample report instead.",
+    });
+  }
+
   let payload: { question?: unknown };
   try {
     payload = await request.json();
   } catch {
-    return NextResponse.json(
-      { error: "Invalid JSON request body." },
-      { status: 400 }
-    );
+    return fail({
+      status: 400,
+      code: "INVALID_REQUEST",
+      message: "Invalid JSON request body.",
+      nextStep: "Reload the page and try again.",
+    });
   }
 
   const question =
-    typeof payload.question === "string" ? payload.question.trim() : "";
-  if (question.length < 6 || question.length > 500) {
-    return NextResponse.json(
-      {
-        error:
-          "Please enter a research question between 6 and 500 characters.",
-      },
-      { status: 400 }
-    );
+    typeof payload.question === "string" ? payload.question.replace(/\s+/g, " ").trim() : "";
+  if (question.length < MIN_QUESTION_CHARS || question.length > MAX_QUESTION_CHARS) {
+    return fail({
+      status: 400,
+      code: "INVALID_QUESTION",
+      message: `Enter a question between ${MIN_QUESTION_CHARS} and ${MAX_QUESTION_CHARS} characters.`,
+      nextStep: "Edit the question and try again.",
+    });
   }
 
-  const { sessionId, cookieValue, isNew } = await getOrCreateSessionId();
-  const initialQuota = getQuotaStatus(sessionId);
-
-  if (!canStartRun(sessionId)) {
+  const state = await readQuotaState();
+  if (!canStartRun(state)) {
     return NextResponse.json(
-      {
-        error: "LIMIT_REACHED",
-        quota: initialQuota,
-      },
+      { error: "LIMIT_REACHED", quota: quotaStatus(state) },
       { status: 429 }
     );
   }
 
-  if (!hasConfiguredGeminiKey()) {
-    return NextResponse.json(
-      {
-        error: "GEMINI_API_KEY_MISSING",
-        message: "No Gemini API key is configured on the server.",
-        counted: false,
-        nextStep:
-          "Add GEMINI_API_KEY in Settings > Secrets, or open a finished sample report.",
+  let upstream: Response;
+  try {
+    upstream = await fetch(`${backendUrl}/research`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "X-Backend-Secret": backendSecret,
       },
-      { status: 503 }
+      body: JSON.stringify({ question }),
+      signal: request.signal,
+      cache: "no-store",
+    });
+  } catch (err) {
+    if (request.signal.aborted) return new Response(null, { status: 499 });
+    console.error("research backend unreachable", err);
+    return fail(
+      {
+        status: 503,
+        code: "BACKEND_WAKING",
+        message: "The research service did not answer. It may be waking up.",
+        nextStep: "Wait about a minute and run it again, or open the finished sample.",
+      },
+      quotaStatus(state)
     );
   }
 
-  const encoder = new TextEncoder();
-  const runStartMs = Date.now();
-  let currentStage: AgentStageId = "planner";
+  // Refused before any work started: not counted against the visitor.
+  if (!upstream.ok || !upstream.body) {
+    return fail(await describeBackendFailure(upstream), quotaStatus(state));
+  }
 
-  const stream = new ReadableStream({
-    async start(controller) {
-      const send = (event: ResearchStreamEvent) => {
-        try {
-          controller.enqueue(
-            encoder.encode(`data: ${JSON.stringify(event)}\n\n`)
-          );
-        } catch {
-          // Stream already closed
-        }
-      };
-
-      const logEvent = (
-        stage: AgentStageId,
-        agentName: string,
-        message: string,
-        status: "info" | "done" | "error",
-        detail?: string
-      ) => {
-        send({
-          type: "log",
-          entry: {
-            id: `${stage}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            timestampMs: Date.now() - runStartMs,
-            stage,
-            agentName,
-            message,
-            detail,
-            status,
-          },
-        });
-      };
-
-      const ensureNotAborted = () => {
-        if (request.signal.aborted) {
-          throw new Error("ABORTED");
-        }
-      };
-
-      try {
-        const ai = getGeminiClient();
-        send({ type: "quota", quota: initialQuota });
-
-        // STAGE 1: PLANNER
-        currentStage = "planner";
-        const plannerStart = Date.now();
-        send({ type: "stage", stage: "planner", status: "active" });
-        logEvent(
-          "planner",
-          "Planner",
-          "Decomposing question into search queries and evaluation axes",
-          "info"
-        );
-
-        const plannerInteraction = await ai.interactions.create({
-          model: "gemini-4-hydrogen",
-          input: `Create a tight, technical research plan for this question: "${question}"`,
-          system_instruction:
-            "You are a senior engineering research planner. Produce a sentence-case report title, 3 concrete search queries for live web retrieval, and 3 to 4 technical evaluation axes. Keep queries specific and free of hype.",
-          generation_config: { thinking_level: "low" },
-          store: false,
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: {
-              type: "object",
-              properties: {
-                reportTitle: { type: "string" },
-                searchQueries: {
-                  type: "array",
-                  items: { type: "string" },
-                },
-                evaluationAxes: {
-                  type: "array",
-                  items: { type: "string" },
-                },
-              },
-              required: ["reportTitle", "searchQueries", "evaluationAxes"],
-            },
-          },
-        });
-
-        ensureNotAborted();
-
-        const planRaw = plannerInteraction.output_text?.trim() || "{}";
-        const plan = JSON.parse(planRaw) as {
-          reportTitle?: string;
-          searchQueries?: string[];
-          evaluationAxes?: string[];
-        };
-
-        const reportTitle = (plan.reportTitle || question).trim();
-        const searchQueries = (plan.searchQueries ?? [question]).slice(0, 3);
-        const evaluationAxes = (
-          plan.evaluationAxes ?? [
-            "Architecture and performance",
-            "Trade-offs and constraints",
-            "Operational considerations",
-          ]
-        ).slice(0, 4);
-
-        const plannerMs = Date.now() - plannerStart;
-        logEvent(
-          "planner",
-          "Planner",
-          `Planned ${searchQueries.length} search queries across ${evaluationAxes.length} axes`,
-          "done",
-          `Axes: ${evaluationAxes.join(", ")}`
-        );
-        send({
-          type: "stage",
-          stage: "planner",
-          status: "completed",
-          durationMs: plannerMs,
-          summary: `${searchQueries.length} queries, ${evaluationAxes.length} axes`,
-        });
-
-        // STAGE 2: SEARCHER
-        currentStage = "searcher";
-        const searcherStart = Date.now();
-        send({ type: "stage", stage: "searcher", status: "active" });
-        logEvent(
-          "searcher",
-          "Searcher",
-          "Running Google Search grounding across primary sources",
-          "info",
-          searchQueries.join(" | ")
-        );
-
-        const searchInteraction = await ai.interactions.create({
-          model: "gemini-4-hydrogen",
-          input: [
-            `Research question: ${question}`,
-            `Search queries to investigate:`,
-            ...searchQueries.map((q, i) => `${i + 1}. ${q}`),
-            `Return factual findings, primary technical documentation details, concrete numbers/benchmarks where available, and clearly attribute facts.`,
-          ].join("\n"),
-          system_instruction:
-            "You are a technical web researcher. Use Google Search to gather grounded facts, benchmarks, specifications, and engineering trade-offs from credible primary sources.",
-          tools: [{ type: "google_search" }],
-          generation_config: { thinking_level: "low" },
-          store: false,
-        });
-
-        ensureNotAborted();
-
-        let sources = mergeGroundedSources(
-          searchInteraction.steps as unknown[] | undefined,
-          []
-        );
-        const searchNotes = searchInteraction.output_text ?? "";
-
-        if (sources.length > 0) {
-          send({ type: "sources", sources });
-        }
-
-        const searcherMs = Date.now() - searcherStart;
-        logEvent(
-          "searcher",
-          "Searcher",
-          `Collected ${sources.length} grounded web sources`,
-          "done",
-          sources
-            .slice(0, 5)
-            .map((s) => s.domain)
-            .join(", ") || "Synthesized web evidence"
-        );
-        send({
-          type: "stage",
-          stage: "searcher",
-          status: "completed",
-          durationMs: searcherMs,
-          summary: `${sources.length} sources retrieved`,
-        });
-
-        // STAGE 3: ANALYST
-        currentStage = "analyst";
-        const analystStart = Date.now();
-        send({ type: "stage", stage: "analyst", status: "active" });
-        logEvent(
-          "analyst",
-          "Analyst",
-          "Cross-referencing evidence against evaluation axes",
-          "info"
-        );
-
-        const analystInteraction = await ai.interactions.create({
-          model: "gemini-4-hydrogen",
-          input: [
-            `Question: ${question}`,
-            `Evaluation axes: ${evaluationAxes.join("; ")}`,
-            `Collected sources:`,
-            ...sources.map((s) => `[${s.id}] ${s.title} (${s.url})`),
-            ``,
-            `Initial search findings:`,
-            searchNotes,
-            ``,
-            `Analyze the evidence across every axis. Run targeted search if specific benchmark numbers, constraints, or counterarguments are missing. Output dense technical notes mapping claims to source numbers [1], [2], etc.`,
-          ].join("\n"),
-          system_instruction:
-            "You are a senior systems analyst. Extract concrete comparisons, failure modes, quantitative bounds, and edge cases. Do not invent numbers that are not supported by search results.",
-          tools: [{ type: "google_search" }],
-          generation_config: { thinking_level: "low" },
-          store: false,
-        });
-
-        ensureNotAborted();
-
-        sources = mergeGroundedSources(
-          analystInteraction.steps as unknown[] | undefined,
-          sources
-        );
-        if (sources.length > 0) {
-          send({ type: "sources", sources });
-        }
-        const analysisNotes = analystInteraction.output_text ?? "";
-
-        const analystMs = Date.now() - analystStart;
-        logEvent(
-          "analyst",
-          "Analyst",
-          "Extracted comparative trade-offs and technical constraints",
-          "done",
-          `Source pool updated to ${sources.length} citations`
-        );
-        send({
-          type: "stage",
-          stage: "analyst",
-          status: "completed",
-          durationMs: analystMs,
-          summary: `Analyzed ${evaluationAxes.length} axes`,
-        });
-
-        // STAGE 4: VERIFIER
-        currentStage = "verifier";
-        const verifierStart = Date.now();
-        send({ type: "stage", stage: "verifier", status: "active" });
-        logEvent(
-          "verifier",
-          "Verifier",
-          "Auditing claims, citations, and missing caveats",
-          "info"
-        );
-
-        const verifierInteraction = await ai.interactions.create({
-          model: "gemini-4-hydrogen",
-          input: [
-            `Question: ${question}`,
-            `Title: ${reportTitle}`,
-            `Available numbered sources:`,
-            ...sources.map((s) => `[${s.id}] ${s.title} — ${s.url}`),
-            ``,
-            `Analyst notes:`,
-            analysisNotes,
-          ].join("\n"),
-          system_instruction:
-            "You are an editorial fact-checker. Audit the analyst notes against the numbered sources, list any caveats or limitations where evidence is bounded, and write a crisp 2-to-3 sentence executiveSummary in plain, direct engineering prose (no hype, no emojis).",
-          generation_config: { thinking_level: "low" },
-          store: false,
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: {
-              type: "object",
-              properties: {
-                executiveSummary: { type: "string" },
-                verifiedPointsCount: { type: "integer" },
-                caveats: {
-                  type: "array",
-                  items: { type: "string" },
-                },
-              },
-              required: [
-                "executiveSummary",
-                "verifiedPointsCount",
-                "caveats",
-              ],
-            },
-          },
-        });
-
-        ensureNotAborted();
-
-        const verifyRaw = verifierInteraction.output_text?.trim() || "{}";
-        const verification = JSON.parse(verifyRaw) as {
-          executiveSummary?: string;
-          verifiedPointsCount?: number;
-          caveats?: string[];
-        };
-
-        const executiveSummary = (
-          verification.executiveSummary ||
-          "Summary synthesized from grounded web sources."
-        ).trim();
-        const caveats = verification.caveats ?? [];
-
-        send({
-          type: "report_meta",
-          title: reportTitle,
-          executiveSummary,
-        });
-
-        const verifierMs = Date.now() - verifierStart;
-        logEvent(
-          "verifier",
-          "Verifier",
-          `Verified ${verification.verifiedPointsCount ?? sources.length} claims and flagged ${caveats.length} caveats`,
-          "done",
-          caveats[0]
-        );
-        send({
-          type: "stage",
-          stage: "verifier",
-          status: "completed",
-          durationMs: verifierMs,
-          summary: `${caveats.length} caveats noted`,
-        });
-
-        // STAGE 5: WRITER (STREAMED)
-        currentStage = "writer";
-        const writerStart = Date.now();
-        send({ type: "stage", stage: "writer", status: "active" });
-        logEvent(
-          "writer",
-          "Writer",
-          "Streaming cited technical brief",
-          "info"
-        );
-
-        const writerStream = await ai.interactions.create({
-          model: "gemini-4-hydrogen",
-          input: [
-            `Write the body of a technical research brief answering: "${question}"`,
-            `Report Title (already displayed separately, do NOT repeat H1): ${reportTitle}`,
-            `Executive Summary (already displayed separately, do NOT repeat it): ${executiveSummary}`,
-            `Evaluation Axes: ${evaluationAxes.join("; ")}`,
-            `Verified Caveats to weave in: ${caveats.join(" | ") || "None"}`,
-            `Numbered Sources (cite inline using [1], [2], etc. ONLY using IDs from this list):`,
-            ...(sources.length > 0
-              ? sources.map((s) => `[${s.id}] ${s.title} (${s.url})`)
-              : ["No external URLs returned; keep claims conservative and transparent."]),
-            ``,
-            `Analyst Findings:`,
-            analysisNotes,
-          ].join("\n"),
-          system_instruction:
-            "You are a technical editorial writer for senior engineers. Write 3 to 4 well-structured sections using Markdown ## headings (sentence case headings, no numbering prefixes, no H1 title, no repeating the executive summary, no trailing References section). Include a clean Markdown comparison table if comparing options. Cite facts inline with [1], [2] matching the provided source numbers. Tone: calm, precise, direct, zero marketing hype, zero emojis.",
-          generation_config: { thinking_level: "low" },
-          stream: true,
-          store: false,
-        });
-
-        for await (const event of writerStream) {
-          ensureNotAborted();
-          if (
-            event.event_type === "step.delta" &&
-            event.delta?.type === "text" &&
-            event.delta.text
-          ) {
-            send({ type: "report_delta", text: event.delta.text });
-          }
-        }
-
-        ensureNotAborted();
-
-        const writerMs = Date.now() - writerStart;
-        const totalDurationMs = Date.now() - runStartMs;
-        logEvent(
-          "writer",
-          "Writer",
-          "Finished technical brief and synchronized citations",
-          "done"
-        );
-        send({
-          type: "stage",
-          stage: "writer",
-          status: "completed",
-          durationMs: writerMs,
-          summary: "Brief complete",
-        });
-
-        const updatedQuota = recordCompletedRun(sessionId);
-        send({
-          type: "complete",
-          totalDurationMs,
-          quota: updatedQuota,
-        });
-      } catch (err) {
-        const formatted = formatGeminiError(err);
-        send({
-          type: "stage",
-          stage: currentStage,
-          status: "failed",
-        });
-        logEvent(
-          currentStage,
-          currentStage.charAt(0).toUpperCase() + currentStage.slice(1),
-          formatted.message,
-          "error",
-          formatted.nextStep
-        );
-        send({
-          type: "error",
-          message: formatted.message,
-          counted: false,
-          nextStep: formatted.nextStep,
-          code: formatted.code,
-          stage: currentStage,
-        });
-      } finally {
-        try {
-          controller.close();
-        } catch {
-          // Ignore close error
-        }
-      }
-    },
-  });
-
+  const next = withRunStarted(state);
   const headers = new Headers({
     "Content-Type": "text/event-stream; charset=utf-8",
     "Cache-Control": "no-cache, no-transform",
-    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
   });
+  headers.append("Set-Cookie", quotaSetCookie(next));
 
-  if (isNew) {
-    headers.set(
-      "Set-Cookie",
-      `${getSessionCookieName()}=${cookieValue}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${60 * 60 * 24 * 7}`
-    );
-  }
-
-  return new Response(stream, { headers });
+  return new Response(relay(upstream, quotaStatus(next), request.signal), { headers });
 }

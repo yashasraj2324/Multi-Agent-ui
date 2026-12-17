@@ -7,6 +7,7 @@ import { AgentRelay } from "@/components/AgentRelay";
 import { AlertBanner } from "@/components/AlertBanner";
 import { ReportBody } from "@/components/ReportBody";
 import { EXAMPLE_TOPICS, FINISHED_SAMPLES } from "@/lib/samples";
+import { STAGE_DEFS, createInitialStages } from "@/lib/stages";
 import type {
   ActivityEntry,
   AgentStageId,
@@ -22,69 +23,6 @@ interface ResearchWorkspaceProps {
 }
 
 type ActiveTab = "report" | "log" | "sources";
-
-function createInitialStages(): AgentStageState[] {
-  return [
-    {
-      id: "planner",
-      label: "Planner",
-      role: "Decomposes query and sets search axes",
-      status: "pending",
-    },
-    {
-      id: "searcher",
-      label: "Searcher",
-      role: "Runs grounded web retrieval",
-      status: "pending",
-    },
-    {
-      id: "analyst",
-      label: "Analyst",
-      role: "Extracts benchmarks and trade-offs",
-      status: "pending",
-    },
-    {
-      id: "verifier",
-      label: "Verifier",
-      role: "Audits claims against citations",
-      status: "pending",
-    },
-    {
-      id: "writer",
-      label: "Writer",
-      role: "Drafts cited editorial brief",
-      status: "pending",
-    },
-  ];
-}
-
-const PIPELINE_SPECS = [
-  {
-    name: "Planner",
-    description:
-      "Breaks the prompt into 3 targeted search queries and 3 to 4 technical evaluation axes using structured JSON output.",
-  },
-  {
-    name: "Searcher",
-    description:
-      "Queries live web documentation and benchmarks via Google Search grounding, capturing verifiable URL citations.",
-  },
-  {
-    name: "Analyst",
-    description:
-      "Cross-references collected evidence across each evaluation axis, running follow-up retrieval for quantitative bounds.",
-  },
-  {
-    name: "Verifier",
-    description:
-      "Audits claims against the numbered source pool, notes caveats or missing data, and drafts the executive summary.",
-  },
-  {
-    name: "Writer",
-    description:
-      "Streams the final editorial brief in Source Serif 4 prose with comparison tables and clickable inline citations.",
-  },
-];
 
 function formatElapsed(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
@@ -164,7 +102,7 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
     setSources(sample.sources);
     setStages(sample.stages);
     setActivityLog(sample.activityLog);
-    setElapsedMs(sample.totalDurationMs);
+    setElapsedMs(0);
     setActiveTab("report");
     setHighlightedSourceId(null);
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -202,10 +140,10 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
 
   async function startResearch(overrideQuestion?: string) {
     const query = (overrideQuestion ?? questionInput).trim();
-    if (query.length < 6) {
+    if (query.length < 12) {
       setRunError({
         title: "Question is too short",
-        message: "Enter at least 6 characters so the Planner can form search queries.",
+        message: "Enter at least 12 characters so the Planner can form search tasks.",
         counted: false,
         nextStep: "Expand your question or select an example topic below.",
       });
@@ -443,16 +381,18 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
             >
               Pipeline
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode("home");
-                setShowAccessPanel((v) => !v);
-              }}
-              className="transition-colors duration-[120ms] hover:text-[#161A23] hover:underline underline-offset-4 whitespace-nowrap shrink-0"
-            >
-              Access
-            </button>
+            {quota.canUnlock ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("home");
+                  setShowAccessPanel((v) => !v);
+                }}
+                className="transition-colors duration-[120ms] hover:text-[#161A23] hover:underline underline-offset-4 whitespace-nowrap shrink-0"
+              >
+                Access
+              </button>
+            ) : null}
           </nav>
 
           {/* Zone 3: 1 primary contextual action */}
@@ -485,12 +425,13 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
             {/* Hero Title & Subtitle */}
             <section className="pb-8">
               <h1 className="max-w-[22ch] text-[28px] font-bold leading-[34px] tracking-[-0.025em] text-[#161A23] [text-wrap:balance] md:text-[40px] md:leading-[46px] md:tracking-[-0.03em]">
-                Multi-agent technical research, traced step by step
+                Multi-agent web research, traced step by step
               </h1>
               <p className="mt-3 max-w-[62ch] text-[16px] leading-[26px] text-[#5A6173]">
-                Ask an engineering or architecture question. Five specialized
-                agents plan queries, retrieve live web sources, audit claims,
-                and write a cited brief.
+                Ask a research question. A planner splits it into search tasks,
+                search agents read the web in parallel, and writers produce a
+                cited report that a critique agent then scores. A live run takes
+                a few minutes.
               </p>
             </section>
 
@@ -520,7 +461,7 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
                   className="rounded-[10px] border border-[#DCDFE8] bg-[#FFFFFF] p-4 shadow-[0_2px_12px_rgba(22,26,35,0.06)] md:p-5"
                 >
                   <label htmlFor="research-question" className="sr-only">
-                    Technical research question
+                    Research question
                   </label>
                   <textarea
                     ref={textareaRef}
@@ -537,15 +478,15 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
                         startResearch();
                       }
                     }}
-                    placeholder="Ask a technical question (e.g., Compare WebGPU compute shaders vs. WebAssembly SIMD)"
+                    placeholder="Ask a research question (e.g., How do solid-state batteries compare with lithium-ion?)"
                     className="w-full resize-none bg-transparent text-[16px] leading-[24px] text-[#161A23] placeholder:text-[#5A6173]/70 focus:outline-none"
                   />
 
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#DCDFE8] pt-3">
                     <span className="text-[13px] text-[#5A6173] tabular-nums">
                       {quota.unlocked
-                        ? "Unlimited runs unlocked"
-                        : `${quota.remaining} of ${quota.limit} public runs remaining`}
+                        ? `Access code applied · ${quota.remaining} of ${quota.limit} runs remaining`
+                        : `${quota.remaining} of ${quota.limit} live ${quota.limit === 1 ? "run" : "runs"} remaining`}
                     </span>
 
                     <button
@@ -614,7 +555,7 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
                   Finished samples
                 </h2>
                 <span className="text-[13px] text-[#5A6173]">
-                  Does not count against public runs
+                  Does not use a live run
                 </span>
               </div>
 
@@ -632,9 +573,7 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
                         {sample.executiveSummary}
                       </p>
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-[#5A6173] tabular-nums">
-                        <span>{formatElapsed(sample.totalDurationMs)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{sample.stages.length} agents</span>
+                        <span>Saved report</span>
                         <span aria-hidden="true">·</span>
                         <span>{sample.sources.length} sources</span>
                       </div>
@@ -664,21 +603,21 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
                 id="pipeline-heading"
                 className="text-[20px] font-semibold leading-[28px] tracking-[-0.015em] text-[#161A23]"
               >
-                How the five agents coordinate
+                How the pipeline works
               </h2>
               <p className="mt-1.5 max-w-[65ch] text-[14px] leading-[22px] text-[#5A6173]">
-                Every live query passes sequentially through five specialized
-                stages before any prose reaches the page.
+                Every live query passes through these stages in order. The search
+                agents and the section writers each run in parallel.
               </p>
 
               <dl className="mt-5 divide-y divide-[#DCDFE8] border-y border-[#DCDFE8]">
-                {PIPELINE_SPECS.map((spec, index) => (
+                {STAGE_DEFS.map((spec, index) => (
                   <div
-                    key={spec.name}
+                    key={spec.id}
                     className="grid grid-cols-1 gap-1.5 py-3.5 sm:grid-cols-[160px_1fr] sm:gap-6"
                   >
                     <dt className="text-[14px] font-semibold text-[#161A23] tabular-nums">
-                      {index + 1}. {spec.name}
+                      {index + 1}. {spec.label}
                     </dt>
                     <dd className="text-[14px] leading-[22px] text-[#5A6173]">
                       {spec.description}
@@ -705,7 +644,9 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
                     <span>
                       {isRunning
                         ? `Running · ${formatElapsed(elapsedMs)}`
-                        : `Completed in ${formatElapsed(elapsedMs)}`}
+                        : isSampleView
+                          ? "Saved report"
+                          : `Completed in ${formatElapsed(elapsedMs)}`}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>
@@ -793,19 +734,21 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
               >
                 Report
               </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === "log"}
-                onClick={() => setActiveTab("log")}
-                className={`-mb-[1px] border-b-2 pb-3 text-[14px] tabular-nums transition-colors duration-[120ms] whitespace-nowrap shrink-0 ${
-                  activeTab === "log"
-                    ? "border-[#3347D6] font-semibold text-[#3347D6]"
-                    : "border-transparent font-medium text-[#5A6173] hover:text-[#161A23]"
-                }`}
-              >
-                Activity log ({activityLog.length})
-              </button>
+              {!isSampleView ? (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "log"}
+                  onClick={() => setActiveTab("log")}
+                  className={`-mb-[1px] border-b-2 pb-3 text-[14px] tabular-nums transition-colors duration-[120ms] whitespace-nowrap shrink-0 ${
+                    activeTab === "log"
+                      ? "border-[#3347D6] font-semibold text-[#3347D6]"
+                      : "border-transparent font-medium text-[#5A6173] hover:text-[#161A23]"
+                  }`}
+                >
+                  Activity log ({activityLog.length})
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="tab"
@@ -846,7 +789,7 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
                         ) : isRunning ? (
                           <div className="space-y-3 py-2">
                             <p className="text-[14px] text-[#5A6173]">
-                              Drafting structured brief from verified sources...
+                              Writers are drafting the report sections...
                             </p>
                             <div className="h-4 w-3/4 rounded-[4px] bg-[#ECEEF4]" />
                             <div className="h-4 w-full rounded-[4px] bg-[#ECEEF4]" />
@@ -854,6 +797,13 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
                           </div>
                         ) : null}
                       </div>
+
+                      {!isRunning && bodyMarkdown ? (
+                        <p className="mt-8 max-w-[68ch] text-[13px] leading-[20px] text-[#5A6173]">
+                          Written by AI agents from web search results. Open the cited
+                          sources before relying on any claim.
+                        </p>
+                      ) : null}
 
                       {/* Print-only bibliography */}
                       {sources.length > 0 ? (
@@ -874,9 +824,9 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
                   ) : isRunning ? (
                     <div className="max-w-[68ch] space-y-4">
                       <p className="text-[14px] font-medium text-[#5A6173]">
-                        Collecting and verifying sources across Planner, Searcher,
-                        Analyst, and Verifier before drafting begins. Inspect live
-                        progress in the Activity log tab.
+                        The report appears when the writers finish. The Planner,
+                        Search agents and Summarizer run first, so expect a wait
+                        of a few minutes. Follow progress in the Activity log tab.
                       </p>
                       <div className="space-y-3 pt-2">
                         <div className="h-7 w-2/3 rounded-[4px] bg-[#ECEEF4]" />
@@ -938,11 +888,11 @@ export function ResearchWorkspace({ initialQuota }: ResearchWorkspaceProps) {
               ) : null}
 
               {activeTab === "sources" ? (
-                <section aria-label="Grounded web sources">
+                <section aria-label="Web sources">
                   {sources.length === 0 ? (
                     <p className="text-[14px] text-[#5A6173]">
                       {isRunning
-                        ? "Grounded web citations will appear here as the Searcher and Analyst retrieve pages."
+                        ? "Sources appear here when the report is ready."
                         : "No external source URLs were attached to this run."}
                     </p>
                   ) : (

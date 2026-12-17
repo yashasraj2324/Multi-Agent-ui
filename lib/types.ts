@@ -43,7 +43,8 @@ export interface ResearchReport {
   sources: ResearchSource[];
   stages: AgentStageState[];
   activityLog: ActivityEntry[];
-  totalDurationMs: number;
+  /** Null for saved samples: the saved file has no timing data. */
+  totalDurationMs: number | null;
   isSample?: boolean;
   createdAt: string;
 }
@@ -52,6 +53,8 @@ export interface DemoQuotaStatus {
   remaining: number;
   limit: number;
   unlocked: boolean;
+  /** False when the operator has not set an access code. */
+  canUnlock: boolean;
 }
 
 export type ResearchStreamEvent =

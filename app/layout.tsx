@@ -20,18 +20,18 @@ const sourceSerif4 = Source_Serif_4({
 export const metadata: Metadata = {
   title: "Multi-Agent Research",
   description:
-    "A public technical demo showing five coordinated Gemini research agents planning, searching live web sources, verifying claims, and writing cited briefs.",
+    "A live demo of a multi-agent research pipeline: a planner, parallel search agents, a summarizer, section writers and a critique agent produce a cited report.",
   openGraph: {
     title: "Multi-Agent Research",
     description:
-      "A public technical demo showing five coordinated Gemini research agents planning, searching live web sources, verifying claims, and writing cited briefs.",
+      "A live demo of a multi-agent research pipeline: a planner, parallel search agents, a summarizer, section writers and a critique agent produce a cited report.",
     type: "website",
   },
   twitter: {
     card: "summary_large_image",
     title: "Multi-Agent Research",
     description:
-      "A public technical demo showing five coordinated Gemini research agents planning, searching live web sources, verifying claims, and writing cited briefs.",
+      "A live demo of a multi-agent research pipeline: a planner, parallel search agents, a summarizer, section writers and a critique agent produce a cited report.",
   },
 };
 
