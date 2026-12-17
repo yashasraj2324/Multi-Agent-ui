@@ -1,0 +1,6 @@
+{
+  "name": "Multi-Agent Research",
+  "description": "A public technical demo showing five coordinated Gemini research agents planning, searching live web sources, verifying claims, and writing cited briefs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
